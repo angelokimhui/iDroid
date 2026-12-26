@@ -284,8 +284,9 @@ struct Picture {
   uint32_t width, height;
   uint64_t bytes_per_row;
   bool rgba16f;
+  uint32_t surface_id = 0;  // held IOSurface for this read (0: none)
 };
-inline constexpr int kMaxFps = 60;
+inline constexpr int kMaxFps = 120;
 // Nominal-deadline scanout pacer: advances `next_scan_us` by the full refresh period while
 // allowing bounded early delivery (period / 10) for VSync jitter. Steady refresh-rate swaps
 // do not phase-beat against the throttle, idle gaps reset the deadline without accumulating
@@ -313,7 +314,7 @@ struct ScanPacer {
       next_scan_us += period;
   }
 };
-void set_scanout(bool (*lock)(Picture*), void (*unlock)());
+void set_scanout(bool (*lock)(Picture*), void (*unlock)(uint32_t));
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
 void changed(bool shown_by_host = false);

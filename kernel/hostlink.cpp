@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -47,6 +48,10 @@
 #include "torch.h"
 #include "wifi.h"
 
+extern "C" {
+extern uint64_t g_hio_front_hold_us;
+extern uint64_t g_hio_front_cpu_us;
+}
 namespace idroid::hostlink {
 
 static pid_t g_audio_owner = 0;  // the process that opened the speaker (audiomxd)
@@ -93,6 +98,8 @@ constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kTimeSampleMagic = 0x53544449;  // 'IDTS'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kRawBgraMagic = 0x46504449;  // 'IDPF': raw BGRA8 frames, w[1]=row stride
+constexpr uint32_t kRawFrameMagic = 0x52464449;  // 'IDFR': raw BGRA8 rows padded to the stride
 constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
 constexpr uint32_t kColorMatrixMagic = 0x58434449;  // 'IDCX': then 9 floats, row-major, linear light
 constexpr uint32_t kColorOptInMagic = 0x4f434449;   // 'IDCO'
@@ -121,7 +128,7 @@ pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 uint32_t g_changes = 0;  // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
-std::atomic<void (*)()> g_scanout_unlock{nullptr};
+std::atomic<void (*)(uint32_t)> g_scanout_unlock{nullptr};
 bool g_power = true;
 uint32_t g_brightness = 0;  // slider + 1, zero until CoreBrightness publishes a position (this process)
 // Guest set_properties runs in children. The framebuffer-owning guest often serves the
@@ -178,6 +185,8 @@ struct PanelClient {
   bool gone = false;  // its connection ended (under g_lock)
   bool sample_clock = false;  // a client on another clock asked for a time sample
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
+  bool raw_bgra = false;  // opted into raw BGRA8 frames via 'IDPF' (under g_lock)
+  uint32_t raw_stride = 0;  // row stride requested in 'IDPF' w[1], 0: packed (under g_lock)
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
   bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
   bool counted_visible = false;  // persistent display panel registered via IDCU/IDCO (under g_lock)
@@ -361,6 +370,15 @@ void* touch_main(void* arg) {
       client->host_shown = w[0] == 0;
       pthread_mutex_unlock(&g_lock);
       continue;
+    } else if (magic == kRawBgraMagic) {
+      const uint32_t stride = w[0] ? w[1] : 0;
+      pthread_mutex_lock(&g_lock);
+      client->raw_bgra = w[0] != 0;
+      client->raw_stride = stride;
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      logf("panel link: raw BGRA8 frames %s (stride %u)", w[0] ? "enabled" : "disabled", stride);
+      continue;
     } else if (magic == kCursorOptInMagic) {
       bool should_warm = false;
       pthread_mutex_lock(&g_lock);
@@ -490,11 +508,111 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
       d[3] = 0xff;
     }
   }
-  unlock();
+  unlock(p.surface_id);
   *width = p.width;
   *height = p.height;
   uint64_t hash = h0 ^ (h1 * 0x9e3779b97f4a7c15ull) ^ (h2 * 0xbf58476d1ce4e5b9ull) ^ (h3 * 0x94d049bb133111ebull);
   return hash ? hash : 1;
+}
+
+
+// Raw BGRA8 rows for the panel relay. If the guest row stride matches the relay's
+// requested stride, returns a direct pointer to the held front surface (caller or
+// writer must unlock *held_id); otherwise copies into `out` padded to want_stride.
+uint64_t scan_raw(std::vector<uint8_t>* out, uint32_t want_stride,
+                  uint32_t* width, uint32_t* height,
+                  const uint8_t** direct, size_t* direct_bytes, uint32_t* held_id,
+                  uint32_t* used_stride, uint32_t* lock_us, uint32_t* copy_us,
+                  uint32_t* hold_us, uint32_t* gpu_us) {
+  auto lock = g_scanout_lock.load();
+  auto unlock = g_scanout_unlock.load();
+  Picture p;
+  const uint64_t lock_t0 = now_us();
+  const uint64_t hold0 = g_hio_front_hold_us;
+  const uint64_t gpu0 = g_hio_front_cpu_us;
+  if (!lock || !unlock || !lock(&p)) return 0;
+  const uint64_t lock_t1 = now_us();
+  if (p.rgba16f) {
+    unlock(p.surface_id);
+    return 0;
+  }
+  const size_t row = static_cast<size_t>(p.width) * 4;
+  size_t stride = row;
+  if (want_stride >= row && want_stride <= row + 4096 && want_stride <= (1u << 20)) stride = want_stride;
+  const bool can_direct = stride == p.bytes_per_row && p.bytes_per_row >= row &&
+                          p.bytes_per_row <= (1u << 20);
+  size_t copy = row;
+  uint8_t* d = nullptr;
+  if (!can_direct) {
+    if (stride > row && p.bytes_per_row >= stride) copy = stride;
+    out->resize(stride * p.height);
+    d = out->data();
+  }
+  const uint8_t* s = p.pixels;
+  constexpr uint64_t kPrime = 0x100000001b3ull;
+  uint64_t h = 0xcbf29ce484222325ull ^ ((static_cast<uint64_t>(p.width) << 32) | p.height) ^
+               (static_cast<uint64_t>(stride) << 17);
+  for (uint32_t y = 0; y < p.height; ++y, s += p.bytes_per_row, d += can_direct ? 0 : stride) {
+    const size_t limit = can_direct ? row : copy;
+    size_t x = 0;
+    uint64_t rh = 0;
+#ifdef __aarch64__
+    uint64x2_t acc = vdupq_n_u64(0);
+    for (; x + 64 <= limit; x += 64) {
+      uint8x16_t v0 = vld1q_u8(s + x);
+      uint8x16_t v1 = vld1q_u8(s + x + 16);
+      uint8x16_t v2 = vld1q_u8(s + x + 32);
+      uint8x16_t v3 = vld1q_u8(s + x + 48);
+      if (!can_direct) {
+        vst1q_u8(d + x, v0);
+        vst1q_u8(d + x + 16, v1);
+        vst1q_u8(d + x + 32, v2);
+        vst1q_u8(d + x + 48, v3);
+      }
+      acc = veorq_u64(acc, vreinterpretq_u64_u8(v0));
+      acc = veorq_u64(acc, vreinterpretq_u64_u8(v1));
+      acc = veorq_u64(acc, vreinterpretq_u64_u8(v2));
+      acc = veorq_u64(acc, vreinterpretq_u64_u8(v3));
+    }
+    rh = vgetq_lane_u64(acc, 0) ^ vgetq_lane_u64(acc, 1);
+#endif
+    if (x < limit) {
+      if (!can_direct) memcpy(d + x, s + x, limit - x);
+      for (; x + 8 <= limit; x += 8) {
+        uint64_t v = 0;
+        memcpy(&v, s + x, sizeof v);
+        rh = (rh ^ v) * kPrime;
+      }
+      for (; x < limit; ++x) rh = (rh ^ s[x]) * kPrime;
+    }
+    h = (h ^ rh ^ (static_cast<uint64_t>(y + 1) * 0x9e3779b97f4a7c15ull)) * kPrime;
+  }
+  const uint64_t copy_t1 = now_us();
+  const uint32_t src_stride = static_cast<uint32_t>(p.bytes_per_row);
+  const uint32_t pw = p.width, ph = p.height;
+  *lock_us = static_cast<uint32_t>(lock_t1 - lock_t0);
+  *copy_us = static_cast<uint32_t>(copy_t1 - lock_t1);
+  *hold_us = static_cast<uint32_t>(g_hio_front_hold_us - hold0);
+  *gpu_us = static_cast<uint32_t>(g_hio_front_cpu_us - gpu0);
+  if (can_direct) {
+    *direct = p.pixels;
+    *direct_bytes = stride * p.height;
+    *held_id = p.surface_id;
+  } else {
+    unlock(p.surface_id);
+    *direct = nullptr;
+    *direct_bytes = 0;
+    *held_id = 0;
+  }
+  *used_stride = static_cast<uint32_t>(stride != row ? stride : 0);
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true)) {
+    logf("panel link: raw frame %ux%u row=%zu src_stride=%u out_stride=%zu copy=%zu direct=%d", pw, ph, row,
+         src_stride, stride, can_direct ? row : copy, can_direct ? 1 : 0);
+  }
+  *width = pw;
+  *height = ph;
+  return h ? h : 1;
 }
 
 // Warm backboardd's swapped-out pages when the panel reconnects after being away in the
@@ -563,11 +681,168 @@ void panel_client_leave() {
   }
 }
 
+
+// A panel client's frame writer: scanning and socket transmission overlap, so the
+// GPU surface wait/copy for the next frame need not wait for the previous ~12 MB send.
+// A slot can either own a copied buffer or point at a held front surface sent directly.
+struct PanelFrameWriter {
+  struct Slot {
+    std::vector<uint8_t> data;
+    uint32_t header[4] = {};
+    bool busy = false;  // scanner filling or writer sending (under queue_mu)
+    const uint8_t* direct = nullptr;
+    size_t direct_bytes = 0;
+    uint32_t hold_id = 0;
+  };
+  int fd = -1;
+  Slot slots[2];
+  int ready[2] = {};
+  int ready_head = 0, ready_count = 0;
+  std::mutex queue_mu;
+  std::condition_variable queue_cv;
+  std::mutex send_mu;  // serializes whole packets with control messages
+  bool stop = false;
+  bool failed = false;
+  uint64_t stat_frames = 0, stat_send_us = 0, stat_start_us = 0;
+
+  int acquire(int* fail) {
+    std::unique_lock<std::mutex> hold(queue_mu);
+    queue_cv.wait(hold, [this] { return failed || !slots[0].busy || !slots[1].busy; });
+    if (failed) {
+      *fail = 1;
+      return -1;
+    }
+    int slot = !slots[0].busy ? 0 : 1;
+    slots[slot].busy = true;
+    slots[slot].direct = nullptr;
+    slots[slot].direct_bytes = 0;
+    slots[slot].hold_id = 0;
+    *fail = 0;
+    return slot;
+  }
+  void release(int slot) {
+    {
+      std::lock_guard<std::mutex> hold(queue_mu);
+      slots[slot].busy = false;
+    }
+    queue_cv.notify_all();
+  }
+  void enqueue(int slot, const uint32_t header[4], const uint8_t* direct, size_t direct_bytes,
+               uint32_t hold_id) {
+    {
+      std::lock_guard<std::mutex> hold(queue_mu);
+      memcpy(slots[slot].header, header, sizeof slots[slot].header);
+      slots[slot].direct = direct;
+      slots[slot].direct_bytes = direct_bytes;
+      slots[slot].hold_id = hold_id;
+      ready[(ready_head + ready_count) % 2] = slot;
+      ++ready_count;
+    }
+    queue_cv.notify_all();
+  }
+  void finish() {
+    {
+      std::lock_guard<std::mutex> hold(queue_mu);
+      stop = true;
+    }
+    queue_cv.notify_all();
+  }
+  void release_pending_holds() {
+    uint32_t ids[2] = {};
+    int n = 0;
+    {
+      std::lock_guard<std::mutex> hold(queue_mu);
+      for (int i = 0; i < 2; ++i) {
+        if (slots[i].hold_id) ids[n++] = slots[i].hold_id;
+        slots[i].hold_id = 0;
+        slots[i].direct = nullptr;
+        slots[i].direct_bytes = 0;
+      }
+    }
+    auto unlock = g_scanout_unlock.load(std::memory_order_acquire);
+    if (unlock) {
+      for (int i = 0; i < n; ++i) unlock(ids[i]);
+    }
+  }
+};
+
+void* panel_frame_writer_main(void* arg) {
+  pthread_setname_np(pthread_self(), "panel-frames");
+  PanelFrameWriter* w = static_cast<PanelFrameWriter*>(arg);
+  for (;;) {
+    int slot = -1;
+    uint32_t header[4] = {};
+    const uint8_t* direct = nullptr;
+    size_t direct_bytes = 0;
+    uint32_t hold_id = 0;
+    {
+      std::unique_lock<std::mutex> hold(w->queue_mu);
+      w->queue_cv.wait(hold, [w] { return w->stop || w->failed || w->ready_count > 0; });
+      if (w->failed || w->ready_count == 0) {
+        if (w->failed || w->stop) break;
+        continue;
+      }
+      slot = w->ready[w->ready_head];
+      w->ready_head = (w->ready_head + 1) % 2;
+      --w->ready_count;
+      memcpy(header, w->slots[slot].header, sizeof header);
+      direct = w->slots[slot].direct;
+      direct_bytes = w->slots[slot].direct_bytes;
+      hold_id = w->slots[slot].hold_id;
+    }
+    const uint64_t t0 = now_us();
+    bool ok;
+    {
+      std::lock_guard<std::mutex> send(w->send_mu);
+      ok = write_all(w->fd, header, sizeof header);
+      if (ok) {
+        if (direct) {
+          ok = write_all(w->fd, direct, direct_bytes);
+        } else {
+          ok = write_all(w->fd, w->slots[slot].data.data(), w->slots[slot].data.size());
+        }
+      }
+    }
+    if (hold_id) {
+      auto unlock = g_scanout_unlock.load(std::memory_order_acquire);
+      if (unlock) unlock(hold_id);
+    }
+    const uint64_t t1 = now_us();
+    {
+      std::lock_guard<std::mutex> hold(w->queue_mu);
+      if (!ok) w->failed = true;
+      w->slots[slot].busy = false;
+      w->slots[slot].direct = nullptr;
+      w->slots[slot].direct_bytes = 0;
+      w->slots[slot].hold_id = 0;
+    }
+    w->queue_cv.notify_all();
+    if (!ok) break;
+    if (w->stat_start_us == 0) w->stat_start_us = t1;
+    w->stat_send_us += t1 - t0;
+    if (++w->stat_frames >= 120) {
+      const uint64_t elapsed = t1 > w->stat_start_us ? t1 - w->stat_start_us : 1;
+      logf("panel link writer: %llu frames %.1f fps send=%.2fms",
+           (unsigned long long)w->stat_frames,
+           1000000.0 * (double)w->stat_frames / (double)elapsed,
+           (double)w->stat_send_us / (1000.0 * (double)w->stat_frames));
+      w->stat_frames = w->stat_send_us = w->stat_start_us = 0;
+    }
+  }
+  return nullptr;
+}
+
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
 // it. Each client's input goes to the one sink.
 void* serve_client(void* arg) {
   PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
   const int fd = client.fd;
+  {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    int sndbuf = 8 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
+  }
   pthread_mutex_lock(&g_lock);
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
   uint32_t seen_host = g_host_changes;
@@ -579,16 +854,28 @@ void* serve_client(void* arg) {
     return kGamepads;
   };
   pthread_mutex_unlock(&g_lock);
+  PanelFrameWriter frames;
+  frames.fd = fd;
+  pthread_t writer;
+  int werr = create_host_thread(&writer, nullptr, panel_frame_writer_main, &frames);
+  if (werr != 0) {
+    logf("ikernel: panel link: cannot start frame writer: errno %d", werr);
+    close(fd);
+    return nullptr;
+  }
   pthread_t reader;
   const int err = create_host_thread(&reader, nullptr, touch_main, &client);
   if (err != 0) {
     // 只有输入线程会报告对端断开。创建失败后不能等待它或 join 未初始化的句柄。
     logf("ikernel: panel link: cannot start input reader: errno %d", err);
+    frames.finish();
+    pthread_join(writer, nullptr);
     close(fd);
     return nullptr;
   }
-  std::vector<uint8_t> out;
   uint64_t sent_hash = 0;
+  uint64_t stat_frames = 0, stat_scan_us = 0, stat_start_us = 0;
+  uint64_t stat_lock_us = 0, stat_copy_us = 0, stat_hold_us = 0, stat_gpu_us = 0;
   ScanPacer pacer;
   int sent_power = -1;
   uint32_t sent_brightness = 0;
@@ -615,12 +902,16 @@ void* serve_client(void* arg) {
     bool cursor_img = false;
     bool cursor_pos_changed = false;
     bool color_changed = false;
+    bool raw_bgra = false;
+    uint32_t raw_stride = 0;
     float color[9];
     int scan_cap_fps = kMaxFps;
 
     pthread_mutex_lock(&g_lock);
     while (true) {
       gone = client.gone;
+      raw_bgra = client.raw_bgra;
+      raw_stride = client.raw_stride;
       power_changed = !gone && (sent_power != g_power || sent_brightness != g_brightness);
       sensor = (gone || power_changed) ? 0 : sensor_changed();
       cursor_img = !gone && !power_changed && !sensor && client.wants_cursor &&
@@ -736,28 +1027,72 @@ void* serve_client(void* arg) {
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
     if (hdr[0] && hdr[0] != kCursorImageMagic) {
+      std::lock_guard<std::mutex> send(frames.send_mu);
       if (!write_all(fd, hdr, sizeof hdr)) break;
       if (hdr[0] == kColorMatrixMagic && !write_all(fd, color, sizeof color)) break;
       continue;
     }
     if (cursor_img) {
+      std::lock_guard<std::mutex> send(frames.send_mu);
       if (!write_all(fd, hdr, sizeof hdr) ||
           (!cursor_copy.empty() && !write_all(fd, cursor_copy.data(), cursor_copy.size())))
         break;
       continue;
     }
+    int slot_fail = 0;
+    int slot = frames.acquire(&slot_fail);
+    if (slot_fail) break;
     pacer.note_scan(now_us(), scan_cap_fps);
-    uint32_t w = 0, h = 0;
-    uint64_t hash = scan(&out, &w, &h);
-    if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
+    uint32_t w = 0, h = 0, out_stride = 0, lock_us = 0, copy_us = 0, hold_us = 0, gpu_us = 0;
+    const uint8_t* direct = nullptr;
+    size_t direct_bytes = 0;
+    uint32_t held_id = 0;
+    const uint64_t scan_t0 = now_us();
+    uint64_t hash = 0;
+    if (raw_bgra) {
+      hash = scan_raw(&frames.slots[slot].data, raw_stride, &w, &h, &direct, &direct_bytes, &held_id,
+                      &out_stride, &lock_us, &copy_us, &hold_us, &gpu_us);
+    } else {
+      hash = scan(&frames.slots[slot].data, &w, &h);
+    }
+    const uint64_t scan_t1 = now_us();
+    if (!hash || hash == sent_hash) {
+      if (held_id) {
+        auto unlock = g_scanout_unlock.load(std::memory_order_acquire);
+        if (unlock) unlock(held_id);
+      }
+      frames.release(slot);
+      continue;  // nothing to show, or the same picture again
+    }
     sent_hash = hash;
-    hdr[0] = kFrameMagic;
+    hdr[0] = (raw_bgra && out_stride) ? kRawFrameMagic : kFrameMagic;
     hdr[1] = w;
     hdr[2] = h;
     hdr[3] = seen;
-    if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data(), out.size())) break;
+    frames.enqueue(slot, hdr, direct, direct_bytes, held_id);
+    if (stat_start_us == 0) stat_start_us = scan_t1;
+    stat_scan_us += scan_t1 - scan_t0;
+    stat_lock_us += lock_us;
+    stat_copy_us += copy_us;
+    stat_hold_us += hold_us;
+    stat_gpu_us += gpu_us;
+    if (++stat_frames >= 120) {
+      const uint64_t elapsed = scan_t1 > stat_start_us ? scan_t1 - stat_start_us : 1;
+      logf("panel link: %llu frames %.1f fps scan=%.2fms lock=%.2fms hold=%.2fms gpu=%.2fms copy=%.2fms",
+           (unsigned long long)stat_frames, 1000000.0 * (double)stat_frames / (double)elapsed,
+           (double)stat_scan_us / (1000.0 * (double)stat_frames),
+           (double)stat_lock_us / (1000.0 * (double)stat_frames),
+           (double)stat_hold_us / (1000.0 * (double)stat_frames),
+           (double)stat_gpu_us / (1000.0 * (double)stat_frames),
+           (double)stat_copy_us / (1000.0 * (double)stat_frames));
+      stat_frames = stat_scan_us = stat_lock_us = stat_copy_us = stat_hold_us = stat_gpu_us = 0;
+      stat_start_us = 0;
+    }
   }
+  frames.finish();
   shutdown(fd, SHUT_RDWR);
+  pthread_join(writer, nullptr);
+  frames.release_pending_holds();
   pthread_join(reader, nullptr);
   pthread_mutex_lock(&g_lock);
   if (client.counted_visible) {
@@ -2199,7 +2534,7 @@ bool sensor_interval_of(Sensor sensor, uint32_t* out_us) {
   return set;
 }
 
-void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
+void set_scanout(bool (*lock)(Picture*), void (*unlock)(uint32_t)) {
   g_scanout_lock.store(lock);
   g_scanout_unlock.store(unlock);
 }

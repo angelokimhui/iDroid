@@ -2577,13 +2577,21 @@ struct FrontBuffer {
 };
 FrontBuffer g_front;
 // The surface a thread of the link reads: held for the read, so its pages stay.
-thread_local uint32_t t_front_read = 0;
+extern "C" uint64_t g_hio_front_hold_us = 0;
+extern "C" uint64_t g_hio_front_cpu_us = 0;
 
 // The link's read of the front buffer. It holds the surface, not the front buffer's lock:
 // making the pixels current may wait for the GPU, whose work on the surface may wait for a
 // swap to be shown, and showing one takes the lock. (So a swap may come meanwhile, and what
 // is read is then a later picture of that surface: one that was or will be on the screen.)
 bool front_lock(hostlink::Picture* out) {
+  auto us_between = [](const timespec& a, const timespec& b) -> uint64_t {
+    const int64_t d = static_cast<int64_t>(b.tv_sec - a.tv_sec) * 1000000LL +
+                      static_cast<int64_t>(b.tv_nsec - a.tv_nsec) / 1000LL;
+    return d > 0 ? static_cast<uint64_t>(d) : 0;
+  };
+  timespec t0, t1, t2;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
   uint32_t id;
   {
     std::lock_guard<std::mutex> hold(g_front.lock);
@@ -2596,15 +2604,18 @@ bool front_lock(hostlink::Picture* out) {
     }
     if (!iosurface::hold(id, &lay, &base)) return false;
     *out = g_front.picture;
+    out->surface_id = id;
   }
-  t_front_read = id;
+  clock_gettime(CLOCK_MONOTONIC, &t1);
   // (Where the GPU works on the surface in place, its pixels are made current first.)
   iosurface::cpu_reads(id);
+  clock_gettime(CLOCK_MONOTONIC, &t2);
+  g_hio_front_hold_us += us_between(t0, t1);
+  g_hio_front_cpu_us += us_between(t1, t2);
   return true;
 }
-void front_unlock() {
-  if (t_front_read) iosurface::unhold(t_front_read);
-  t_front_read = 0;
+void front_unlock(uint32_t id) {
+  if (id) iosurface::unhold(id);
 }
 
 void retire_front() {
